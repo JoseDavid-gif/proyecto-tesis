@@ -15,6 +15,7 @@ import '../services/ia_service.dart';
 import '../services/arcore_depth_frame.dart';
 import '../services/arcore_depth_service.dart';
 import '../services/cloudinary_service.dart';
+import '../services/detection_attempt_coordinator.dart';
 import '../services/location_validation_service.dart';
 import '../services/supabase_service.dart';
 import '../models/bache_model.dart';
@@ -85,13 +86,15 @@ class _ReportScreenState extends State<ReportScreen>
   bool _modeloListo = false;
   bool _usarArCoreDepth = false;
   bool _vistaArCoreLista = false;
-  bool _loopArCoreActivo = false;
-  int _generacionArCore = 0;
+  final DetectionAttemptCoordinator _intentosArCore =
+      DetectionAttemptCoordinator();
+  bool _reiniciandoBusqueda = false;
   ArCoreDepthFrame? _ultimoFrameArCore;
 
   Future<void>? _transicionStream;
   Future<void> _transicionLifecycle = Future.value();
   int _generacionCamara = 0;
+  int _generacionBusqueda = 0;
 
   Map<String, dynamic>? _resultado;
   File? _fotoEvidencia;
@@ -241,8 +244,7 @@ class _ReportScreenState extends State<ReportScreen>
   Future<void> _pausarPorLifecycle() async {
     _generacionCamara++;
     if (_usarArCoreDepth) {
-      _generacionArCore++;
-      _loopArCoreActivo = false;
+      _intentosArCore.invalidate();
       try {
         await _arCoreDepthService.pauseDepthCamera();
       } catch (error) {
@@ -613,7 +615,7 @@ class _ReportScreenState extends State<ReportScreen>
   }
 
   void _iniciarLoopArCore() {
-    if (_loopArCoreActivo ||
+    if (_intentosArCore.loopActive ||
         !_vistaArCoreLista ||
         !_usarArCoreDepth ||
         _appEnPausa ||
@@ -621,8 +623,8 @@ class _ReportScreenState extends State<ReportScreen>
         !_modeloListo) {
       return;
     }
-    _loopArCoreActivo = true;
-    final generacion = ++_generacionArCore;
+    final generacion = _intentosArCore.startLoop();
+    if (generacion == null) return;
     unawaited(_ejecutarLoopArCore(generacion));
   }
 
@@ -633,16 +635,22 @@ class _ReportScreenState extends State<ReportScreen>
           !_appEnPausa &&
           !_deteccionPausada &&
           _usarArCoreDepth &&
-          generacion == _generacionArCore) {
+          _intentosArCore.isCurrent(generacion)) {
         if (!_guardando && !_procesandoFrame) {
           final frameAcceptedAtUs = developer.Timeline.now;
           final frame = await _arCoreDepthService.acquireFrame();
-          if (frame != null && mounted && generacion == _generacionArCore) {
+          if (frame != null &&
+              mounted &&
+              _intentosArCore.isCurrent(generacion)) {
             _ultimoFrameArCore = frame;
-            await _procesarFrameArCore(frame, frameAcceptedAtUs);
+            await _procesarFrameArCore(
+              frame,
+              frameAcceptedAtUs,
+              generacion,
+            );
           }
         }
-        if (generacion != _generacionArCore) break;
+        if (!_intentosArCore.isCurrent(generacion)) break;
         await Future<void>.delayed(const Duration(milliseconds: 2500));
       }
     } on PlatformException catch (error) {
@@ -652,14 +660,16 @@ class _ReportScreenState extends State<ReportScreen>
       debugPrint('Error procesando ARCore: $error');
       if (mounted && !_cerrandoPantalla) await _cambiarAFallbackCamara();
     } finally {
-      if (generacion == _generacionArCore) _loopArCoreActivo = false;
+      _intentosArCore.complete(generacion);
     }
   }
 
   Future<void> _procesarFrameArCore(
     ArCoreDepthFrame frame,
     int frameAcceptedAtUs,
+    int generacion,
   ) async {
+    final generacionBusqueda = _generacionBusqueda;
     _procesandoFrame = true;
     if (mounted) setState(() => _analizando = true);
     try {
@@ -667,7 +677,12 @@ class _ReportScreenState extends State<ReportScreen>
         frame,
         frameAcceptedAtUs: frameAcceptedAtUs,
       );
-      if (!mounted || _cerrandoPantalla) return;
+      if (!mounted ||
+          _cerrandoPantalla ||
+          generacionBusqueda != _generacionBusqueda ||
+          !_intentosArCore.isCurrent(generacion)) {
+        return;
+      }
       if (resultado == null) {
         setState(() {
           _resultado = null;
@@ -678,9 +693,14 @@ class _ReportScreenState extends State<ReportScreen>
       }
 
       _deteccionPausada = true;
-      _generacionArCore++;
+      _intentosArCore.invalidate();
       await _capturarFotoEvidencia();
-      if (!mounted || _cerrandoPantalla) return;
+      if (!mounted ||
+          _cerrandoPantalla ||
+          generacionBusqueda != _generacionBusqueda) {
+        await _eliminarFotoEvidenciaLocal();
+        return;
+      }
       setState(() {
         _resultado = resultado;
         _mensaje = _fotoEvidencia != null
@@ -703,8 +723,7 @@ class _ReportScreenState extends State<ReportScreen>
 
   Future<void> _cambiarAFallbackCamara() async {
     if (!_usarArCoreDepth || _cerrandoPantalla) return;
-    _generacionArCore++;
-    _loopArCoreActivo = false;
+    _intentosArCore.invalidate();
     _vistaArCoreLista = false;
     _ultimoFrameArCore = null;
     try {
@@ -730,6 +749,7 @@ class _ReportScreenState extends State<ReportScreen>
     if (_cerrandoPantalla) return;
     if (_cameraController == null) return;
     if (!_cameraController!.value.isInitialized) return;
+    final generacionBusqueda = _generacionBusqueda;
 
     final ahora = DateTime.now();
 
@@ -760,7 +780,11 @@ class _ReportScreenState extends State<ReportScreen>
         frameAcceptedAtUs: frameAcceptedAtUs,
       );
 
-      if (!mounted || _cerrandoPantalla) return;
+      if (!mounted ||
+          _cerrandoPantalla ||
+          generacionBusqueda != _generacionBusqueda) {
+        return;
+      }
 
       if (resultado != null) {
         _deteccionPausada = true;
@@ -768,7 +792,12 @@ class _ReportScreenState extends State<ReportScreen>
         await _detenerStreamDeteccion();
         await _capturarFotoEvidencia();
 
-        if (!mounted || _cerrandoPantalla) return;
+        if (!mounted ||
+            _cerrandoPantalla ||
+            generacionBusqueda != _generacionBusqueda) {
+          await _eliminarFotoEvidenciaLocal();
+          return;
+        }
 
         setState(() {
           _resultado = resultado;
@@ -1102,58 +1131,74 @@ class _ReportScreenState extends State<ReportScreen>
   }
 
   Future<void> _reanudarDeteccion() async {
-    if (_guardando) return;
+    if (_guardando || _reiniciandoBusqueda) return;
     if (_cerrandoPantalla) return;
 
-    if (_fotoSubidaPendiente != null) {
-      final abandonar = await showDialog<bool>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => AlertDialog(
-          title: const Text('Registro pendiente'),
-          content: const Text(
-            'La foto ya fue cargada, pero el bache aún no se guardó. '
-            'Reintenta el registro para vincularla. Si abandonas, la foto '
-            'podría quedar sin asociar.',
+    setState(() => _reiniciandoBusqueda = true);
+    _generacionBusqueda++;
+
+    try {
+      if (_usarArCoreDepth) {
+        _intentosArCore.invalidate();
+      }
+
+      if (_fotoSubidaPendiente != null) {
+        final abandonar = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => AlertDialog(
+            title: const Text('Registro pendiente'),
+            content: const Text(
+              'La foto ya fue cargada, pero el bache aún no se guardó. '
+              'Reintenta el registro para vincularla. Si abandonas, la foto '
+              'podría quedar sin asociar.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Volver al registro'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Abandonar'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Volver al registro'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Abandonar'),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || _cerrandoPantalla || abandonar != true) return;
-    }
+        );
+        if (!mounted || _cerrandoPantalla || abandonar != true) return;
+      }
 
-    await _eliminarFotoEvidenciaLocal();
-    if (_fotoSubidaPendiente != null) {
-      debugPrint(
-        'Se abandonó un registro con una foto remota aún no vinculada.',
-      );
-    }
+      await _eliminarFotoEvidenciaLocal();
+      if (_fotoSubidaPendiente != null) {
+        debugPrint(
+          'Se abandonó un registro con una foto remota aún no vinculada.',
+        );
+      }
 
-    if (!mounted) return;
+      if (!mounted || _cerrandoPantalla) return;
 
-    setState(() {
-      _resultado = null;
-      _fotoSubidaPendiente = null;
-      _fechaRegistroPendiente = null;
-      _mensaje = 'Buscando bache...';
-      _deteccionPausada = false;
-      _analizando = false;
-      _ultimoAnalisis = null;
-    });
+      setState(() {
+        _resultado = null;
+        _fotoSubidaPendiente = null;
+        _fechaRegistroPendiente = null;
+        _ultimoFrameArCore = null;
+        _mensaje = 'Buscando bache...';
+        _deteccionPausada = false;
+        _analizando = false;
+        _ultimoAnalisis = null;
+      });
 
-    if (_usarArCoreDepth) {
-      _iniciarLoopArCore();
-    } else {
-      await _iniciarStreamDeteccion();
+      if (_usarArCoreDepth) {
+        _iniciarLoopArCore();
+      } else {
+        await _iniciarStreamDeteccion();
+      }
+    } finally {
+      if (mounted && !_cerrandoPantalla) {
+        setState(() => _reiniciandoBusqueda = false);
+      } else {
+        _reiniciandoBusqueda = false;
+      }
     }
   }
 
@@ -1188,7 +1233,7 @@ class _ReportScreenState extends State<ReportScreen>
         await _transicionLifecycle;
       } catch (_) {}
       await _liberarCamara();
-      _generacionArCore++;
+      _intentosArCore.invalidate();
       try {
         await _arCoreDepthService.disposeDepthCamera();
       } catch (error) {
@@ -1528,7 +1573,9 @@ class _ReportScreenState extends State<ReportScreen>
           SizedBox(
             width: double.infinity,
             child: OutlinedButton.icon(
-              onPressed: _guardando ? null : _reanudarDeteccion,
+              onPressed: _guardando || _reiniciandoBusqueda
+                  ? null
+                  : _reanudarDeteccion,
               icon: const Icon(Icons.refresh),
               label: Text(
                 _resultado != null ? 'Seguir detectando' : 'Reiniciar búsqueda',
